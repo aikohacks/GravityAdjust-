@@ -155,7 +155,7 @@ class LeastSquaresConfigDialog(QDialog):
             "substituted into the observation equations and never "
             "change; only the non-fixed stations are solved."
         )
-        self.radio_mode_partial.setChecked(True)
+        self.radio_mode_hard_fixed.setChecked(True)
         self.mode_group = QButtonGroup(self)
         self.mode_group.addButton(self.radio_mode_partial)
         self.mode_group.addButton(self.radio_mode_hard_fixed)
