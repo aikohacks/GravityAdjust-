@@ -400,7 +400,13 @@ class NetworkAdjustment:
             daily_dataframes: list of DataFrames, one per day/circuit,
                 each with "Station" and "DeltaG" columns (and
                 "MeanSigma" if relative_sigma_source="mean_sigma_column"),
-                in original visit order.
+                in original visit order. Ties are read as consecutive
+                rows (Station[i-1] -> Station[i], row 0 = anchor)
+                UNLESS the file has an explicit "From" column, in
+                which case every row i is read as From[i] -> Station[i]
+                and the From column also overrides which station each
+                DeltaG ties from (e.g. out-of-order or re-visited
+                circuits).
             base_station_df: DataFrame with "Station", "KnownG", "Sigma"
                 columns.
             mode: "partial" (Approach A) or "hard_fixed" (Approach B).
@@ -574,6 +580,50 @@ class NetworkAdjustment:
         sigma_to = _endpoint_sigma(to_index, "the 'to' visit")
         return float(np.sqrt(sigma_from ** 2 + sigma_to ** 2))
 
+    def _iter_ties(self, day_df):
+        """
+        Yield every relative-tie observation in a day file as
+        (from_index, from_station, to_index, to_station, delta_g).
+
+        Two input formats are supported:
+
+        1. Explicit "From" column (any file whose header matches
+           From/from): every row i is the tie From[i] -> Station[i]
+           with DeltaG[i]. `from_index` is the row of the From
+           station's most recent PRIOR visit in this day file (used
+           by the time/MeanSigma weighting), or falls back to the
+           tie's own row when the From station was never visited
+           earlier (e.g. a base station outside the circuit). Rows
+           with blank DeltaG or blank From are skipped.
+
+        2. Legacy consecutive-row format (no From column): tie row i
+           connects Station[i-1] -> Station[i] with DeltaG[i] (row 0
+           is the anchor/starting visit and contributes no
+           observation) -- exactly the convention used before.
+        """
+        if "From" in day_df.columns:
+            last_seen = {}
+            for i in range(len(day_df)):
+                to_station = self._normalize_station_id(day_df.iloc[i]["Station"])
+                last_seen[to_station] = i
+                delta_g = day_df.iloc[i]["DeltaG"]
+                from_value = day_df.iloc[i]["From"]
+                if pd.isna(delta_g) or pd.isna(from_value):
+                    continue
+                from_station = self._normalize_station_id(from_value)
+                yield (last_seen.get(from_station, i), from_station,
+                       i, to_station, delta_g)
+        else:
+            for i in range(1, len(day_df)):
+                delta_g = day_df.iloc[i]["DeltaG"]
+                if pd.isna(delta_g):
+                    continue
+                yield (i - 1,
+                       self._normalize_station_id(day_df.iloc[i - 1]["Station"]),
+                       i,
+                       self._normalize_station_id(day_df.iloc[i]["Station"]),
+                       delta_g)
+
     def _build_network_partial(
         self, daily_dataframes, base_values, base_sigma,
         relative_sigma_source, manual_relative_sigma, manual_base_sigma,
@@ -589,6 +639,12 @@ class NetworkAdjustment:
         for day_df in daily_dataframes:
             for station in day_df["Station"]:
                 station_order.setdefault(self._normalize_station_id(station), None)
+            # With an explicit From column, a station may appear ONLY
+            # as a tie endpoint (e.g. a base outside the circuit) --
+            # it must still get a column if it is a free unknown.
+            if "From" in day_df.columns:
+                for station in day_df["From"]:
+                    station_order.setdefault(self._normalize_station_id(station), None)
         for sid in base_values:
             station_order.setdefault(sid, None)
 
@@ -602,15 +658,9 @@ class NetworkAdjustment:
         rows_A, rows_L, rows_sigma, obs_labels = [], [], [], []
 
         for day_number, day_df in enumerate(daily_dataframes, start=1):
-            for i in range(1, len(day_df)):
-                from_station = self._normalize_station_id(day_df.iloc[i - 1]["Station"])
-                to_station = self._normalize_station_id(day_df.iloc[i]["Station"])
-                delta_g = day_df.iloc[i]["DeltaG"]
-                if pd.isna(delta_g):
-                    continue
-
+            for from_index, from_station, to_index, to_station, delta_g in self._iter_ties(day_df):
                 sigma_value = self._relative_sigma_for_row(
-                    day_df, i - 1, i, relative_sigma_source,
+                    day_df, from_index, to_index, relative_sigma_source,
                     manual_relative_sigma, weighted,
                 )
 
@@ -666,6 +716,14 @@ class NetworkAdjustment:
                 sid = self._normalize_station_id(station)
                 if sid not in base_values:
                     free_station_order.setdefault(sid, None)
+            # With an explicit From column, a free station may appear
+            # ONLY as a tie endpoint (never as a Station) -- it must
+            # still be collected as a free unknown.
+            if "From" in day_df.columns:
+                for station in day_df["From"]:
+                    sid = self._normalize_station_id(station)
+                    if sid not in base_values:
+                        free_station_order.setdefault(sid, None)
 
         station_ids = list(free_station_order.keys())
         station_index = {sid: idx for idx, sid in enumerate(station_ids)}
@@ -683,13 +741,7 @@ class NetworkAdjustment:
         closure_checks = []
 
         for day_number, day_df in enumerate(daily_dataframes, start=1):
-            for i in range(1, len(day_df)):
-                from_station = self._normalize_station_id(day_df.iloc[i - 1]["Station"])
-                to_station = self._normalize_station_id(day_df.iloc[i]["Station"])
-                delta_g = day_df.iloc[i]["DeltaG"]
-                if pd.isna(delta_g):
-                    continue
-
+            for from_index, from_station, to_index, to_station, delta_g in self._iter_ties(day_df):
                 from_fixed = from_station in base_values
                 to_fixed = to_station in base_values
 
@@ -706,7 +758,7 @@ class NetworkAdjustment:
                     continue
 
                 sigma_value = self._relative_sigma_for_row(
-                    day_df, i - 1, i, relative_sigma_source,
+                    day_df, from_index, to_index, relative_sigma_source,
                     manual_relative_sigma, weighted,
                 )
 
